@@ -2824,6 +2824,22 @@ public class DataNetwork extends StateMachine {
     }
 
     /**
+     * Samsung's Exynos RIL (Galaxy A10-A40) hands over the MTU as the same 16-bit value twice
+     * in one int: 0x05000500 for 1280, 0x05B805B8 for 1464. ConnectivityService refuses that
+     * for the interface and the routes end up with 65520, so TCP sizes its segments for a link
+     * it doesn't have. Over the IPsec-protected IMS connection the first full-size segment, the
+     * INVITE of an outgoing VoLTE call, then never gets through and the call hangs. Unpack the
+     * low 16 bits when high and low halves match (the Exynos packed format); anything out of
+     * range counts as "not reported" and falls back to the legacy MTU / APN / carrier default.
+     */
+    private static int sanitizeMtu(int mtu, int minMtu) {
+        if (mtu > 0xFFFF && (mtu >>> 16) == (mtu & 0xFFFF)) {
+            mtu &= 0xFFFF;
+        }
+        return (mtu >= minMtu && mtu <= 9000) ? mtu : 0;
+    }
+
+    /**
      * Update data network based on the latest {@link DataCallResponse}.
      *
      * @param response The data call response from data service.
@@ -2886,7 +2902,10 @@ public class DataNetwork extends StateMachine {
         }
 
         // For backwards compatibility, use getMtu() if getMtuV4() is not available.
-        int mtuV4 = response.getMtuV4() > 0 ? response.getMtuV4() : response.getMtu();
+        int mtuV4 = sanitizeMtu(response.getMtuV4(), 576);
+        if (mtuV4 <= 0) {
+            mtuV4 = sanitizeMtu(response.getMtu(), 576);
+        }
 
         if (mtuV4 <= 0) {
             // Use back up value from data profile.
@@ -2899,7 +2918,10 @@ public class DataNetwork extends StateMachine {
         }
 
         // For backwards compatibility, use getMtu() if getMtuV6() is not available.
-        int mtuV6 = response.getMtuV6() > 0 ? response.getMtuV6() : response.getMtu();
+        int mtuV6 = sanitizeMtu(response.getMtuV6(), 1280);
+        if (mtuV6 <= 0) {
+            mtuV6 = sanitizeMtu(response.getMtu(), 1280);
+        }
         if (mtuV6 <= 0) {
             // Use back up value from data profile.
             if (mDataProfile.getApnSetting() != null) {
