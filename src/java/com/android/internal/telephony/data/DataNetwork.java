@@ -2832,11 +2832,19 @@ public class DataNetwork extends StateMachine {
      * low 16 bits when high and low halves match (the Exynos packed format); anything out of
      * range counts as "not reported" and falls back to the legacy MTU / APN / carrier default.
      */
-    private static int sanitizeMtu(int mtu, int minMtu) {
+    private int sanitizeMtu(int mtu, int minMtu) {
+        int rawMtu = mtu;
         if (mtu > 0xFFFF && (mtu >>> 16) == (mtu & 0xFFFF)) {
             mtu &= 0xFFFF;
+            log("Unpacked doubled RIL MTU 0x" + Integer.toHexString(rawMtu) + " -> " + mtu);
         }
-        return (mtu >= minMtu && mtu <= 9000) ? mtu : 0;
+        if (mtu >= minMtu && mtu <= 9000) {
+            return mtu;
+        }
+        if (rawMtu != 0) {
+            log("Ignoring out-of-range RIL MTU " + rawMtu + " (min=" + minMtu + ")");
+        }
+        return 0;
     }
 
     /**
@@ -2872,11 +2880,18 @@ public class DataNetwork extends StateMachine {
         }
 
         // Set link addresses
+        boolean hasIpv4 = false;
+        boolean hasIpv6 = false;
         if (!response.getAddresses().isEmpty()) {
             for (LinkAddress la : response.getAddresses()) {
                 if (!la.getAddress().isAnyLocalAddress()) {
                     logv("addr/pl=" + la.getAddress() + "/" + la.getPrefixLength());
                     linkProperties.addLinkAddress(la);
+                    if (la.getAddress() instanceof java.net.Inet4Address) {
+                        hasIpv4 = true;
+                    } else if (la.getAddress() instanceof java.net.Inet6Address) {
+                        hasIpv6 = true;
+                    }
                 }
             }
         } else {
@@ -2941,8 +2956,17 @@ public class DataNetwork extends StateMachine {
 
         // LinkProperties.setMtu should be deprecated. The mtu for each route has been already
         // provided in addRoute() above. For backwards compatibility, we still need to provide
-        // a value for the legacy MTU. Use the higher value of v4 and v6 value here.
-        linkProperties.setMtu(Math.max(mtuV4, mtuV6));
+        // a value for the legacy MTU. Avoid inflating IPv4-only low MTUs (576..1279) with
+        // the IPv6 default MTU when IPv6 is not configured on this PDN.
+        int legacyMtu;
+        if (hasIpv4 && !hasIpv6) {
+            legacyMtu = mtuV4;
+        } else if (hasIpv6 && !hasIpv4) {
+            legacyMtu = mtuV6;
+        } else {
+            legacyMtu = Math.max(mtuV4, mtuV6);
+        }
+        linkProperties.setMtu(legacyMtu);
 
         if (mDataProfile.getApnSetting() != null
                 && !TextUtils.isEmpty(mDataProfile.getApnSetting().getProxyAddressAsString())) {

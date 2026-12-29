@@ -128,6 +128,7 @@ public class EmergencyNumberTracker extends Handler {
 
     private List<EmergencyNumber> mEmergencyNumberListFromDatabase = new ArrayList<>();
     private List<EmergencyNumber> mEmergencyNumberListFromRadio = new ArrayList<>();
+    private volatile boolean mLoggedRadioIndicationUnavailable = false;
     private List<EmergencyNumber> mEmergencyNumberListWithPrefix = new ArrayList<>();
     private List<EmergencyNumber> mEmergencyNumberListFromTestMode = new ArrayList<>();
     private List<EmergencyNumber> mEmergencyNumberList = new ArrayList<>();
@@ -675,6 +676,9 @@ public class EmergencyNumberTracker extends Handler {
             try {
                 EmergencyNumber.mergeSameNumbersInEmergencyNumberList(emergencyNumberListRadio);
                 mEmergencyNumberListFromRadio = emergencyNumberListRadio;
+                if (!mEmergencyNumberListFromRadio.isEmpty()) {
+                    mLoggedRadioIndicationUnavailable = false;
+                }
                 if (!DBG) {
                     mEmergencyNumberListRadioLocalLog.log("updateRadioEmergencyNumberList:"
                             + emergencyNumberListRadio);
@@ -1234,8 +1238,11 @@ public class EmergencyNumberTracker extends Handler {
     private List<EmergencyNumber> getEmergencyNumberListFromEccListDatabaseAndTest() {
         List<EmergencyNumber> mergedEmergencyNumberList = getEmergencyNumberListFromEccList();
         if (!mEmergencyNumberListFromDatabase.isEmpty()) {
-            loge("getEmergencyNumberListFromEccListDatabaseAndTest: radio indication is"
-                    + " unavailable in 1.4 HAL.");
+            if (!mLoggedRadioIndicationUnavailable) {
+                mLoggedRadioIndicationUnavailable = true;
+                logd("getEmergencyNumberListFromEccListDatabaseAndTest: radio indication is"
+                        + " unavailable in 1.4 HAL.");
+            }
             mergedEmergencyNumberList.addAll(mEmergencyNumberListFromDatabase);
             mergedEmergencyNumberList.addAll(getEmergencyNumberListWithPrefix(
                     mEmergencyNumberListFromDatabase));

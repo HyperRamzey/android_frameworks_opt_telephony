@@ -50,8 +50,10 @@ import com.android.telephony.Rlog;
 import java.io.FileDescriptor;
 import java.io.PrintWriter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 /**
  * @hide
@@ -89,6 +91,19 @@ public class GsmCdmaCallTracker extends CallTracker {
     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
     private GsmCdmaConnection mPendingMO;
     private boolean mHangupPendingMO;
+
+    private static final int EVENT_RADIO_OFF_OR_NOT_AVAILABLE = 20;
+    private static final int EVENT_PENDING_MO_TIMEOUT = 21;
+    private static final int EVENT_HANGUP_PENDING_MO_TIMEOUT = 22;
+
+    private static final long PENDING_MO_TIMEOUT_MS = 35_000L;
+    private static final long HANGUP_PENDING_MO_TIMEOUT_MS = 4_000L;
+
+    private int mOperationGeneration = 0;
+    private int mNextOpId = 1;
+    private int mActiveDialOpId = -1;
+    private boolean mActiveDialOpPending = false;
+    private final Set<Integer> mAbandonedOpIds = new HashSet<>();
 
     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
     private GsmCdmaPhone mPhone;
@@ -159,6 +174,7 @@ public class GsmCdmaCallTracker extends CallTracker {
         mCi.registerForCallStateChanged(this, EVENT_CALL_STATE_CHANGE, null);
         mCi.registerForOn(this, EVENT_RADIO_AVAILABLE, null);
         mCi.registerForNotAvailable(this, EVENT_RADIO_NOT_AVAILABLE, null);
+        mCi.registerForOffOrNotAvailable(this, EVENT_RADIO_OFF_OR_NOT_AVAILABLE, null);
 
         // Register receiver for ECM exit
         IntentFilter filter = new IntentFilter();
@@ -183,6 +199,13 @@ public class GsmCdmaCallTracker extends CallTracker {
     private void reset() {
         Rlog.d(LOG_TAG, "reset");
 
+        cancelPendingMoTimeouts();
+        mOperationGeneration++;
+        mAbandonedOpIds.clear();
+        mPendingOperations = 0;
+        mNeedsPoll = false;
+        mLastRelevantPoll = null;
+
         for (GsmCdmaConnection gsmCdmaConnection : mConnections) {
             if (gsmCdmaConnection != null) {
                 gsmCdmaConnection.onDisconnect(DisconnectCause.ERROR_UNSPECIFIED);
@@ -197,6 +220,8 @@ public class GsmCdmaCallTracker extends CallTracker {
         }
 
         mPendingMO = null;
+        mHangupPendingMO = false;
+        mPendingCallInEcm = false;
         clearDisconnected();
     }
 
@@ -338,9 +363,11 @@ public class GsmCdmaCallTracker extends CallTracker {
             // Always unmute when initiating a new call
             setMute(false);
 
+            Message dialComplete = obtainCompleteMessage();
+            armPendingMoTimeout(dialComplete.arg2);
             mCi.dial(mPendingMO.getAddress(), mPendingMO.isEmergencyCall(),
                     mPendingMO.getEmergencyNumberInfo(), mPendingMO.hasKnownUserIntentEmergency(),
-                    clirMode, uusInfo, obtainCompleteMessage());
+                    clirMode, uusInfo, dialComplete);
         }
 
         if (mNumberConverted) {
@@ -457,20 +484,27 @@ public class GsmCdmaCallTracker extends CallTracker {
 
             // In Ecm mode, if another emergency call is dialed, Ecm mode will not exit.
             if (!isPhoneInEcmMode || (isPhoneInEcmMode && isEmergencyCall)) {
+                Message dialComplete = obtainCompleteMessage();
+                armPendingMoTimeout(dialComplete.arg2);
                 mCi.dial(mPendingMO.getAddress(), mPendingMO.isEmergencyCall(),
                         mPendingMO.getEmergencyNumberInfo(),
                         mPendingMO.hasKnownUserIntentEmergency(), clirMode,
-                        obtainCompleteMessage());
+                        dialComplete);
             } else if (DomainSelectionResolver.getInstance().isDomainSelectionSupported()) {
                 mPendingCallInEcm = true;
                 final int finalClirMode = clirMode;
                 Runnable onComplete = new Runnable() {
                     @Override
                     public void run() {
+                        if (mPendingMO == null) {
+                            return;
+                        }
+                        Message dialComplete = obtainCompleteMessage();
+                        armPendingMoTimeout(dialComplete.arg2);
                         mCi.dial(mPendingMO.getAddress(), mPendingMO.isEmergencyCall(),
                         mPendingMO.getEmergencyNumberInfo(),
                         mPendingMO.hasKnownUserIntentEmergency(), finalClirMode,
-                        obtainCompleteMessage());
+                        dialComplete);
                     }
                 };
                 EmergencyStateTracker.getInstance().exitEmergencyCallbackMode(onComplete,
@@ -664,7 +698,66 @@ public class GsmCdmaCallTracker extends CallTracker {
         if (DBG_POLL) log("obtainCompleteMessage: pendingOperations=" +
                 mPendingOperations + ", needsPoll=" + mNeedsPoll);
 
-        return obtainMessage(what);
+        Message msg = obtainMessage(what);
+        msg.arg1 = mOperationGeneration;
+        msg.arg2 = mNextOpId++;
+        return msg;
+    }
+
+    @Override
+    protected Message obtainNoPollCompleteMessage(int what) {
+        Message msg = super.obtainNoPollCompleteMessage(what);
+        msg.arg1 = mOperationGeneration;
+        msg.arg2 = mNextOpId++;
+        return msg;
+    }
+
+    private void armPendingMoTimeout(int opId) {
+        mActiveDialOpId = opId;
+        mActiveDialOpPending = true;
+        removeMessages(EVENT_PENDING_MO_TIMEOUT);
+        removeMessages(EVENT_HANGUP_PENDING_MO_TIMEOUT);
+        sendMessageDelayed(obtainMessage(EVENT_PENDING_MO_TIMEOUT, opId, 0),
+                PENDING_MO_TIMEOUT_MS);
+    }
+
+    private void cancelPendingMoTimeouts() {
+        removeMessages(EVENT_PENDING_MO_TIMEOUT);
+        removeMessages(EVENT_HANGUP_PENDING_MO_TIMEOUT);
+        mActiveDialOpId = -1;
+        mActiveDialOpPending = false;
+    }
+
+    private boolean operationComplete(Message msg) {
+        if (msg != null) {
+            if (msg.arg1 != mOperationGeneration) {
+                Rlog.w(LOG_TAG, "operationComplete: ignoring stale generation " + msg.arg1
+                        + " (current=" + mOperationGeneration + ", what=" + msg.what + ")");
+                return false;
+            }
+            if (msg.arg2 == mActiveDialOpId) {
+                mActiveDialOpPending = false;
+            }
+            if (mAbandonedOpIds.remove(msg.arg2)) {
+                AsyncResult ar = (msg.obj instanceof AsyncResult) ? (AsyncResult) msg.obj : null;
+                Rlog.w(LOG_TAG, "operationComplete: late response for abandoned opId="
+                        + msg.arg2 + ", reconciling with modem");
+                if (mCi.getRadioState() == TelephonyManager.RADIO_POWER_ON) {
+                    if ((ar == null || ar.exception == null)
+                            && mPendingMO == null
+                            && mForegroundCall.isIdle()
+                            && !mRingingCall.isRinging()
+                            && mBackgroundCall.isIdle()) {
+                        mCi.hangupForegroundResumeBackground(obtainCompleteMessage());
+                    } else {
+                        pollCallsWhenSafe();
+                    }
+                }
+                return false;
+            }
+        }
+        operationComplete();
+        return true;
     }
 
     private void operationComplete() {
@@ -680,6 +773,33 @@ public class GsmCdmaCallTracker extends CallTracker {
             // this should never happen
             Rlog.e(LOG_TAG,"GsmCdmaCallTracker.pendingOperations < 0");
             mPendingOperations = 0;
+        }
+    }
+
+    private void handlePendingMoTimeout(int opId, boolean wasHangup) {
+        if (mPendingMO == null || opId != mActiveDialOpId) {
+            return;
+        }
+        boolean dialOpStillPending = mActiveDialOpPending;
+        Rlog.w(LOG_TAG, "Pending MO timed out (wasHangup=" + wasHangup + ", opId=" + opId
+                + ", dialOpStillPending=" + dialOpStillPending
+                + ", pendingOps=" + mPendingOperations + "); detaching stuck call");
+        cancelPendingMoTimeouts();
+        if (dialOpStillPending) {
+            mAbandonedOpIds.add(opId);
+            mPendingOperations = Math.max(0, mPendingOperations - 1);
+        }
+
+        GsmCdmaConnection stuckMo = mPendingMO;
+        mPendingMO = null;
+        mHangupPendingMO = false;
+
+        stuckMo.onDisconnect(wasHangup ? DisconnectCause.LOCAL : DisconnectCause.ERROR_UNSPECIFIED);
+        internalClearDisconnected();
+        updatePhoneState();
+        mPhone.notifyPreciseCallStateChanged();
+        if (mCi.getRadioState() == TelephonyManager.RADIO_POWER_ON) {
+            pollCallsWhenSafe();
         }
     }
 
@@ -773,6 +893,7 @@ public class GsmCdmaCallTracker extends CallTracker {
                     mPendingMO.mIndex = i;
                     mPendingMO.update(dc);
                     mPendingMO = null;
+                    cancelPendingMoTimeouts();
 
                     // Someone has already asked to hangup this call
                     if (mHangupPendingMO) {
@@ -898,6 +1019,7 @@ public class GsmCdmaCallTracker extends CallTracker {
             mDroppedDuringPoll.add(mPendingMO);
             mPendingMO = null;
             mHangupPendingMO = false;
+            cancelPendingMoTimeouts();
         }
 
         if (newRinging != null) {
@@ -1011,10 +1133,58 @@ public class GsmCdmaCallTracker extends CallTracker {
     }
 
     private void handleRadioNotAvailable() {
-        // handlePollCalls will clear out its
-        // call list when it gets the CommandException
-        // error result from this
+        // Clear any wedged pending operations/calls immediately and let a poll
+        // reconcile when the radio interface recovers.
+        handleRadioOffOrNotAvailable();
         pollCallsWhenSafe();
+    }
+
+    private void handleRadioOffOrNotAvailable() {
+        cancelPendingMoTimeouts();
+        mOperationGeneration++;
+        mAbandonedOpIds.clear();
+        mPendingOperations = 0;
+        mNeedsPoll = false;
+        mLastRelevantPoll = null;
+        mPendingCallInEcm = false;
+
+        boolean hasAnyDisconnected = false;
+        if (mPendingMO != null) {
+            GsmCdmaConnection pending = mPendingMO;
+            mPendingMO = null;
+            mHangupPendingMO = false;
+            hasAnyDisconnected |= pending.onDisconnect(DisconnectCause.POWER_OFF);
+        }
+
+        for (int i = 0; i < mConnections.length; i++) {
+            GsmCdmaConnection conn = mConnections[i];
+            if (conn != null) {
+                mConnections[i] = null;
+                hasAnyDisconnected |= conn.onDisconnect(DisconnectCause.POWER_OFF);
+            }
+        }
+
+        for (GsmCdmaConnection conn : mDroppedDuringPoll) {
+            if (conn != null) {
+                hasAnyDisconnected |= conn.onDisconnect(DisconnectCause.POWER_OFF);
+            }
+        }
+        mDroppedDuringPoll.clear();
+
+        for (Iterator<Connection> it = mHandoverConnections.iterator(); it.hasNext();) {
+            Connection hoConnection = it.next();
+            if (hoConnection != null) {
+                hasAnyDisconnected |= hoConnection.onDisconnect(DisconnectCause.POWER_OFF);
+            }
+            it.remove();
+        }
+
+        if (hasAnyDisconnected) {
+            internalClearDisconnected();
+            updatePhoneState();
+            mPhone.notifyPreciseCallStateChanged();
+            updateMetrics(mConnections);
+        }
     }
 
     //***** Called from GsmCdmaConnection
@@ -1031,6 +1201,11 @@ public class GsmCdmaCallTracker extends CallTracker {
 
             if (Phone.DEBUG_PHONE) log("hangup: set hangupPendingMO to true");
             mHangupPendingMO = true;
+            if (mActiveDialOpId != -1 && !hasMessages(EVENT_HANGUP_PENDING_MO_TIMEOUT)) {
+                sendMessageDelayed(
+                        obtainMessage(EVENT_HANGUP_PENDING_MO_TIMEOUT, mActiveDialOpId, 0),
+                        HANGUP_PENDING_MO_TIMEOUT_MS);
+            }
         } else {
             try {
                 mCi.hangupConnection (conn.getGsmCdmaIndex(), obtainCompleteMessage());
@@ -1085,7 +1260,10 @@ public class GsmCdmaCallTracker extends CallTracker {
             logHangupEvent(call);
             mCi.hangupWaitingOrBackground(obtainCompleteMessage());
         } else if (call == mForegroundCall) {
-            if (call.isDialingOrAlerting()) {
+            if (mPendingMO != null) {
+                log("(foregnd) hangup pending MO...");
+                hangup(mPendingMO);
+            } else if (call.isDialingOrAlerting()) {
                 if (Phone.DEBUG_PHONE) {
                     log("(foregnd) hangup dialing or alerting...");
                 }
@@ -1213,10 +1391,14 @@ public class GsmCdmaCallTracker extends CallTracker {
             break;
 
             case EVENT_OPERATION_COMPLETE:
-                operationComplete();
+                operationComplete(msg);
             break;
 
             case EVENT_CONFERENCE_RESULT:
+                if (msg.arg1 != mOperationGeneration) {
+                    operationComplete(msg);
+                    break;
+                }
                 ar = (AsyncResult) msg.obj;
                 if (ar.exception != null) {
                     // The conference merge failed, so notify listeners.  Ultimately this
@@ -1230,6 +1412,10 @@ public class GsmCdmaCallTracker extends CallTracker {
             case EVENT_SEPARATE_RESULT:
             case EVENT_ECT_RESULT:
             case EVENT_SWITCH_RESULT:
+                if (msg.arg1 != mOperationGeneration) {
+                    operationComplete(msg);
+                    break;
+                }
                 ar = (AsyncResult) msg.obj;
                 if (ar.exception != null) {
                     if (msg.what == EVENT_SWITCH_RESULT) {
@@ -1248,7 +1434,7 @@ public class GsmCdmaCallTracker extends CallTracker {
                     }
                     mPhone.notifySuppServiceFailed(getFailedService(msg.what));
                 }
-                operationComplete();
+                operationComplete(msg);
                 break;
 
             case EVENT_GET_LAST_CALL_FAIL_CAUSE:
@@ -1256,7 +1442,9 @@ public class GsmCdmaCallTracker extends CallTracker {
                 String vendorCause = null;
                 ar = (AsyncResult)msg.obj;
 
-                operationComplete();
+                if (!operationComplete(msg)) {
+                    break;
+                }
 
                 if (ar.exception != null) {
                     if (ar.exception instanceof CommandException) {
@@ -1356,6 +1544,18 @@ public class GsmCdmaCallTracker extends CallTracker {
 
             case EVENT_RADIO_NOT_AVAILABLE:
                 handleRadioNotAvailable();
+            break;
+
+            case EVENT_RADIO_OFF_OR_NOT_AVAILABLE:
+                handleRadioOffOrNotAvailable();
+            break;
+
+            case EVENT_PENDING_MO_TIMEOUT:
+                handlePendingMoTimeout(msg.arg1, false);
+            break;
+
+            case EVENT_HANGUP_PENDING_MO_TIMEOUT:
+                handlePendingMoTimeout(msg.arg1, true);
             break;
 
             default:{
